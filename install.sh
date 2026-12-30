@@ -1,269 +1,299 @@
-#!/bin/bash
-# Opencode Unlimited Usage — installer
+#!/usr/bin/env bash
+# install.sh — OpenCode Unlimited (proxy-mode WARP rotation) installer.
 #
-# ONE SHOT: opencode + cloudflare warp (apt/dnf/pacman, whatever your distro
-# speaks) + TUN mode + keeper + guard + lane shim + credit enforcement +
-# self-verify. you run one line, you get a working system.
-set -u
+# Targets stock OpenCode v2.7.0 on Linux/WSL2. WARP must already be in
+# WarpProxy mode on 127.0.0.1 (port discovered from `warp-cli --accept-tos
+# settings`). No sudo, no iptables, no systemd system units, no TUN mode.
+set -euo pipefail
 
-BRAND="opencode-unlimited"
-DEST="$HOME/.local/share/$BRAND"
-UNIT_KEEPER="/etc/systemd/system/${BRAND}-keeper.service"
-UNIT_GUARD="$HOME/.config/systemd/user/${BRAND}-guard.service"
-SHIM="$HOME/.local/bin/opencode"
-SUDOERS_FILE="/etc/sudoers.d/$BRAND"
-REPO="https://github.com/ELECTRONBreach/opencode-unlimited-usage"
-RAW="https://raw.githubusercontent.com/ELECTRONBreach/opencode-unlimited-usage/main"
+OUC_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-unlimited"
+OUC_RAW_BASE="${OUC_RAW_BASE:-https://raw.githubusercontent.com/ElectronBreach/opencode-unlimited-usage/v2}"
 
-say(){ echo -e "  $*"; }
-ok(){ echo -e "  \e[32m✓\e[0m $*"; }
-bad(){ echo -e "  \e[31m✗\e[0m $*"; }
-die(){ bad "$*"; exit 1; }
+say()  { printf '  %s\n' "$*"; }
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33m!\033[0m %s\n' "$*"; }
+bad()  { printf '  \033[31m✗\033[0m %s\n' "$*"; }
+die()  { bad "$*"; exit 1; }
 
-SRC="$(cd "$(dirname "${BASH_SOURCE[0]:-}")" 2>/dev/null && pwd)"
-[ -n "$SRC" ] && [ -d "$SRC/scripts" ] || SRC=""   # piped-from-curl: fetch from github
-
-echo ""
-echo "  ============================="
-echo "  Opencode Unlimited Usage"
-echo "  ============================="
-echo ""
-
-# ---------------------------------------------------------------- platform
-[ "$(id -u)" = 0 ] && die "run me as your normal user, not root"
-command -v systemctl >/dev/null 2>&1 || die "systemd not found — this build is linux+systemd only"
-command -v python3 >/dev/null 2>&1 || die "python3 required (apt/dnf/pacman install python3)"
-command -v curl    >/dev/null 2>&1 || die "curl required"
-systemd-run --user --scope true >/dev/null 2>&1 || die "user systemd not running (are you inside a plain docker?)"
-[ -e /dev/net/tun ] || die "/dev/net/tun missing — enable TUN in your VM/WSL settings first"
-
-# ---------------------------------------------------------------- sudo
-# order: cached (sudo -n) → password prompt from your terminal (curl | bash
-# has no usable stdin — rustup and homebrew solve it the same way) →
-# stdin fallback for people who download the script first.
-if ! sudo -n true 2>/dev/null; then
-  if bash -c 'sudo -v </dev/tty' 2>/dev/null; then
-    ok "sudo authenticated"
-  elif [ ! -t 0 ]; then
-    sudo -S -v >/dev/null 2>&1 || die "sudo failed — password came wrong from stdin"
-    ok "sudo authenticated (from stdin)"
-  else
-    die "sudo failed — run me from a real terminal"
-  fi
+# ---- refuse root -----------------------------------------------------------
+if [ "$(id -u)" -eq 0 ]; then
+  echo "refuse root: run install.sh as your normal user, not root" >&2
+  exit 1
 fi
 
-# ---------------------------------------------------------------- distro
-PKR=""
-command -v apt-get >/dev/null 2>&1 && PKR=apt
-[ -z "$PKR" ] && command -v dnf >/dev/null 2>&1 && PKR=dnf
-[ -z "$PKR" ] && command -v pacman >/dev/null 2>&1 && PKR=pacman
-[ -n "$PKR" ] || die "no apt/dnf/pacman — install cloudflare-warp yourself, then re-run me"
-
-# ---------------------------------------------------------------- opencode CLI
-OC_REAL=""
-if [ -x "$HOME/.opencode/bin/opencode" ]; then
-  OC_REAL="$HOME/.opencode/bin/opencode"
-elif command -v opencode >/dev/null 2>&1; then
-  OC_REAL="$(command -v opencode)"
-fi
-if [ -z "$OC_REAL" ]; then
-  say "opencode CLI not found — installing (official installer)"
-  if curl -fsSL https://opencode.ai/install 2>/dev/null | bash >/dev/null 2>&1; then
-    [ -x "$HOME/.opencode/bin/opencode" ] && OC_REAL="$HOME/.opencode/bin/opencode"
-  fi
-  [ -n "$OC_REAL" ] || die "opencode install failed — do it yourself: https://opencode.ai/install"
-  ok "opencode installed"
-else
-  ok "opencode found: $OC_REAL"
-fi
-
-# ---------------------------------------------------------------- warp-cli
-WARP=""
-if command -v warp-cli >/dev/null 2>&1; then
-  WARP="$(command -v warp-cli)"
-elif [ -x "$HOME/.local/bin/warp-cli" ]; then
-  WARP="$HOME/.local/bin/warp-cli"
-fi
-if [ -z "$WARP" ]; then
-  say "warp-cli not found — installing cloudflare warp client"
-  case "$PKR" in
-    apt)
-      sudo apt-get update -qq >/dev/null 2>&1
-      sudo apt-get install -y -qq curl gpg lsb-release >/dev/null 2>&1
-      curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
-        | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg >/dev/null 2>&1
-      echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" \
-        | sudo tee /etc/apt/sources.list.d/cloudflare-client.list >/dev/null
-      sudo apt-get update -qq >/dev/null 2>&1
-      sudo apt-get install -y -qq cloudflare-warp >/dev/null 2>&1
-      ;;
-    dnf)
-      # cloudflare doesn't ship official dnf repo bins for every fedora release;
-      # the defvd route is their rpm. fall back to it.
-      sudo dnf -y install gpg >/dev/null 2>&1
-      REL=$(curl -fsSL https://api.github.com/repos/cloudflare-warp/cloudflare-warp-rpm/releases/latest 2>/dev/null \
-        | python3 -c "import json,sys
-try:
-    a=json.load(sys.stdin)['assets']
-    print(next(x['browser_download_url'] for x in a if 'x86_64.rpm' in x['name']))
-except Exception:
-    print('')" 2>/dev/null)
-      if [ -n "$REL" ]; then
-        curl -fsSL "$REL" -o /tmp/warp-install.rpm && sudo dnf -y install /tmp/warp-install.rpm >/dev/null 2>&1 && rm -f /tmp/warp-install.rpm
-      else
-        sudo dnf -y install cloudflare-warp >/dev/null 2>&1
-      fi
-      ;;
-    pacman)
-      if command -v yay >/dev/null 2>&1; then
-        yay -S --noconfirm cloudflare-warp-bin >/dev/null 2>&1
-      elif command -v paru >/dev/null 2>&1; then
-        paru -S --noconfirm cloudflare-warp-bin >/dev/null 2>&1
-      else
-        die "arch needs yay or paru for cloudflare-warp-bin — install either, re-run me"
-      fi
-      ;;
-  esac
-  command -v warp-cli >/dev/null 2>&1 && WARP="$(command -v warp-cli)"
-  [ -n "$WARP" ] || die "warp-cli install failed — see https://pkg.cloudflareclient.com/"
-  ok "cloudflare warp installed"
-else
-  ok "warp-cli found: $WARP"
-fi
-
-# warp-cli callers: some boxes wrap warp-cli with a shim that already passes
-# --accept-tos, and passing it twice makes the CLI die. so: try with the
-# flag first (fresh installs need it), fall back to without (shimmed boxes).
-sw(){  sudo -n "$WARP" --accept-tos "$@" >/dev/null 2>&1 && return 0; sudo -n "$WARP" "$@" >/dev/null 2>&1; }
-swo(){ sudo -n "$WARP" --accept-tos "$@" 2>/dev/null && return 0; sudo -n "$WARP" "$@" 2>/dev/null; }
-
-# ---------------------------------------------------------------- scripts
-mkdir -p "$DEST/scripts" "$HOME/.local/bin"
-if [ -n "$SRC" ]; then
-  cp "$SRC/scripts/"*.sh "$DEST/scripts/"
-  [ -f "$SRC/AGENTS.md" ] && cp "$SRC/AGENTS.md" "$DEST/AGENTS.md"
-else
-  say "fetching scripts from github"
-  for f in warp-keeper.sh zen-lane.sh zen-guard.sh zen-hop.sh doctor.sh; do
-    curl -fsSL "$RAW/scripts/$f" -o "$DEST/scripts/$f" || die "could not fetch $f"
-  done
-  curl -fsSL "$RAW/AGENTS.md" -o "$DEST/AGENTS.md" 2>/dev/null || true
-fi
-chmod +x "$DEST/scripts/"*.sh
-
-# scripts pick the warp binary themselves (OUC_WARP_BIN env if the service
-# provides one, else standard paths). no baking — sed-editing scripts after
-# download is how you ship a broken script.
-# hop + doctor on PATH
-ln -sf "$DEST/scripts/zen-hop.sh" "$HOME/.local/bin/${BRAND}-hop"
-ln -sf "$DEST/scripts/doctor.sh"  "$HOME/.local/bin/${BRAND}-doctor"
-ok "scripts in $DEST"
-
-# ---------------------------------------------------------------- sudoers (warp-cli for the unattended guard, read-only iptables
-# verification for the doctor). the iptables entries are exact-args matches —
-# list-only, sudoers will not accept anything else from that rule.
-SUDOERS_NEED="$USER ALL=(root) NOPASSWD: $WARP, /usr/sbin/iptables -nL OUC_LEAKGUARD, /usr/sbin/ip6tables -nL OUC_LEAKGUARD"
-SUDOERS_NOW="$(sudo -n cat "$SUDOERS_FILE" 2>/dev/null || echo '')"
-if [ "$SUDOERS_NOW" != "$SUDOERS_NEED" ]; then
-  say "sudoers: passwordless warp-cli + read-only kill-switch verify"
-  printf '%s\n' "$SUDOERS_NEED" | sudo tee "$SUDOERS_FILE" >/dev/null
-  sudo chmod 440 "$SUDOERS_FILE"
-  sudo visudo -c >/dev/null 2>&1 || { sudo rm -f "$SUDOERS_FILE"; die "sudoers rejected — this should never happen"; }
-fi
-sw status || die "passwordless warp-cli did not work — check $SUDOERS_FILE"
-ok "passwordless warp-cli works"
-
-# ---------------------------------------------------------------- warp: register + TUN mode + connect
-say "registering warp + tunnel up"
-sw registration new >/dev/null 2>&1   # already-registered boxes just error, fine
-sw mode warp
-sw connect
-CONNECTED=0
-for i in $(seq 1 10); do
-  sleep 3
-  swo status | head -1 | grep -q Connected && { CONNECTED=1; break; }
+# ---- platform + required tools ---------------------------------------------
+case "$(uname -s)" in
+  Linux) ;;
+  *) die "linux required (this tool targets Linux/WSL2)" ;;
+esac
+for c in python3 curl bash; do
+  command -v "$c" >/dev/null 2>&1 || die "$c required"
 done
-[ "$CONNECTED" = 1 ] \
-  && ok "warp tunnel: connected (TUN mode)" \
-  || say "warp not up yet — the keeper will keep retrying every 45s"
 
-# ---------------------------------------------------------------- keeper (root service)
-cat > /tmp/ouc-keeper-unit <<EOF
-[Unit]
-Description=Opencode Unlimited — warp keeper (tunnel enforce + kill-switch)
-After=network-online.target
-Wants=network-online.target
+# ---- systemctl --user (warn, continue) ------------------------------------
+HAVE_SYSTEMCTL=0
+if command -v systemctl >/dev/null 2>&1; then
+  if systemctl --user show-environment >/dev/null 2>&1; then
+    HAVE_SYSTEMCTL=1
+  else
+    warn "systemctl --user unavailable — guard service will not auto-start; continuing"
+  fi
+else
+  warn "systemctl not found — guard service cannot be installed; continuing"
+fi
 
-[Service]
-ExecStart=/bin/bash $DEST/scripts/warp-keeper.sh
-Restart=always
-RestartSec=10
+mkdir -p "$OUC_HOME/scripts" "$HOME/.local/bin"
 
-[Install]
-WantedBy=multi-user.target
+# ---- resolve local script dir (local clone) -------------------------------
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ]; then
+  d="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+  if [ -n "$d" ] && [ -d "$d/scripts" ]; then
+    SCRIPT_DIR="$d"
+  fi
+fi
+
+FILES=(lib.sh zen-hop.sh zen-guard.sh zen-lane.sh doctor.sh db-clean.py)
+COMMAND_FILES=(rotate-ip.md ip-status.md reset-limit.md)
+
+copy_or_fetch() {
+  local f="$1"
+  if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/scripts/$f" ]; then
+    cp "$SCRIPT_DIR/scripts/$f" "$OUC_HOME/scripts/$f"
+  else
+    curl -fsSL "$OUC_RAW_BASE/scripts/$f" -o "$OUC_HOME/scripts/$f" \
+      || die "could not fetch $f"
+  fi
+  case "$f" in
+    *.sh|*.py) chmod +x "$OUC_HOME/scripts/$f" ;;
+  esac
+}
+
+copy_command_or_fetch() {
+  local f="$1"
+  mkdir -p "$OUC_HOME/commands"
+  if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/commands/$f" ]; then
+    cp "$SCRIPT_DIR/commands/$f" "$OUC_HOME/commands/$f"
+  else
+    curl -fsSL "$OUC_RAW_BASE/commands/$f" -o "$OUC_HOME/commands/$f" \
+      || die "could not fetch commands/$f"
+  fi
+}
+
+# ---- copy lib.sh first, then source it ------------------------------------
+copy_or_fetch lib.sh
+# shellcheck source=/dev/null
+. "$OUC_HOME/scripts/lib.sh"
+
+# defensive fallbacks if lib.sh lacks helpers (other worker may be in flight)
+if ! type ouc_find_warp >/dev/null 2>&1; then
+  ouc_find_warp() {
+    if [ -n "${OUC_WARP_BIN:-}" ] && [ -x "${OUC_WARP_BIN}" ]; then
+      printf '%s\n' "$OUC_WARP_BIN"; return 0
+    fi
+    if command -v warp-cli >/dev/null 2>&1; then
+      command -v warp-cli; return 0
+    fi
+    for p in /usr/bin/warp-cli /usr/local/bin/warp-cli "$HOME/.local/bin/warp-cli"; do
+      [ -x "$p" ] && { printf '%s\n' "$p"; return 0; }
+    done
+    return 1
+  }
+fi
+if ! type ouc_warp_port >/dev/null 2>&1; then
+  ouc_warp_port() {
+    local w="${1:-}" out port
+    [ -n "$w" ] || w="$(ouc_find_warp 2>/dev/null || true)"
+    [ -n "${w:-}" ] || { printf '40000\n'; return 0; }
+    out="$("$w" --accept-tos settings 2>/dev/null || "$w" settings 2>/dev/null || true)"
+    port="$(printf '%s\n' "$out" | grep -iE 'proxy.*port|port.*proxy' | grep -oE '[0-9]{2,5}' | head -n 1 || true)"
+    [ -n "${port:-}" ] || port=40000
+    printf '%s\n' "$port"
+  }
+fi
+
+for f in "${FILES[@]}"; do
+  [ "$f" = "lib.sh" ] && continue
+  copy_or_fetch "$f"
+done
+for f in "${COMMAND_FILES[@]}"; do
+  copy_command_or_fetch "$f"
+done
+
+# ---- find warp-cli; abort with exact instructions if missing --------------
+WARP_BIN=""
+if ! WARP_BIN="$(ouc_find_warp 2>/dev/null)"; then
+  WARP_BIN=""
+fi
+if [ -z "${WARP_BIN:-}" ] || [ ! -x "$WARP_BIN" ]; then
+  die "warp-cli not found. Install Cloudflare WARP first:
+  https://pkg.cloudflareclient.com/
+  Then re-run this installer."
+fi
+
+# ---- check WarpProxy mode; do not change WARP mode ------------------------
+SETTINGS_OUT="$("$WARP_BIN" --accept-tos settings 2>/dev/null || true)"
+if ! printf '%s\n' "$SETTINGS_OUT" | grep -qi 'WarpProxy'; then
+  echo "WARP is not in proxy mode. Run these, then re-run installer:" >&2
+  echo "  warp-cli --accept-tos mode proxy" >&2
+  echo "  warp-cli --accept-tos proxy port 40000" >&2
+  echo "  warp-cli --accept-tos connect" >&2
+  exit 1
+fi
+
+# ---- warn if not connected; continue --------------------------------------
+STATUS_OUT="$("$WARP_BIN" --accept-tos status 2>/dev/null || true)"
+if ! printf '%s\n' "$STATUS_OUT" | grep -qi 'Connected'; then
+  warn "WARP status is not Connected. Installation continues; connect before use:"
+  echo "  warp-cli --accept-tos connect"
+fi
+
+PORT="$(ouc_warp_port "$WARP_BIN" 2>/dev/null || true)"
+[ -n "${PORT:-}" ] || PORT=40000
+case "$PORT" in ''|*[!0-9]*) PORT=40000 ;; esac
+
+# ---- detect real opencode binary -----------------------------------------
+REAL=""
+if [ -n "${OUC_REAL_BIN:-}" ] && [ -x "${OUC_REAL_BIN}" ]; then
+  REAL="$OUC_REAL_BIN"
+elif [ -x "$HOME/.opencode/bin/opencode" ]; then
+  REAL="$HOME/.opencode/bin/opencode"
+else
+  if command -v opencode >/dev/null 2>&1; then
+    CAND="$(command -v opencode)"
+    if command -v readlink >/dev/null 2>&1; then
+      RESOLVED="$(readlink -f "$CAND" 2>/dev/null || printf '%s' "$CAND")"
+    else
+      RESOLVED="$CAND"
+    fi
+    SHIM_PATH="$HOME/.local/bin/opencode"
+    if [ "$RESOLVED" != "$SHIM_PATH" ] && ! printf '%s' "$RESOLVED" | grep -q 'zen-lane'; then
+      REAL="$RESOLVED"
+    fi
+  fi
+fi
+
+if [ -z "${REAL:-}" ] || [ ! -x "$REAL" ]; then
+  die "real opencode binary not found. Install OpenCode first (https://opencode.ai/install) or set OUC_REAL_BIN."
+fi
+REAL="$(readlink -f "$REAL" 2>/dev/null || printf '%s' "$REAL")"
+printf '%s\n' "$REAL" > "$OUC_HOME/real-opencode.path"
+
+# ---- backup existing ~/.local/bin/opencode --------------------------------
+SHIM="$HOME/.local/bin/opencode"
+if [ -e "$SHIM" ] || [ -L "$SHIM" ]; then
+  if [ -L "$SHIM" ]; then
+    target="$(readlink "$SHIM" 2>/dev/null || true)"
+    printf 'symlink:%s\n' "$target" > "$OUC_HOME/original-opencode.path"
+  elif [ -f "$SHIM" ]; then
+    if ! grep -q 'zen-lane' "$SHIM" 2>/dev/null; then
+      cp "$SHIM" "$OUC_HOME/original-opencode.bin"
+      printf 'file:original-opencode.bin\n' > "$OUC_HOME/original-opencode.path"
+    fi
+  fi
+fi
+
+# ---- write shim atomically -------------------------------------------------
+TMP_SHIM="$(mktemp "$HOME/.local/bin/.opencode.XXXXXX")"
+cat > "$TMP_SHIM" <<EOF
+#!/usr/bin/env bash
+exec "$OUC_HOME/scripts/zen-lane.sh" "\$@"
 EOF
-sudo install -m 755 "$DEST/scripts/warp-keeper.sh" /usr/local/bin/${BRAND}-keeper
-sudo install -m 644 /tmp/ouc-keeper-unit "$UNIT_KEEPER"
-sudo systemctl daemon-reload
-sudo systemctl enable --now ${BRAND}-keeper >/dev/null 2>&1
-systemctl is-active ${BRAND}-keeper 2>/dev/null | grep -q active \
-  && ok "keeper service (root): running" \
-  || die "keeper did not start — check: systemctl status ${BRAND}-keeper"
+chmod 755 "$TMP_SHIM"
+mv -f "$TMP_SHIM" "$SHIM"
 
-# ---------------------------------------------------------------- guard (user service)
-mkdir -p "$HOME/.config/systemd/user"
-cat > "$UNIT_GUARD" <<EOF
+# ---- symlinks for hop + doctor -------------------------------------------
+ln -sfn "$OUC_HOME/scripts/zen-hop.sh" "$HOME/.local/bin/opencode-unlimited-hop"
+ln -sfn "$OUC_HOME/scripts/doctor.sh"  "$HOME/.local/bin/opencode-unlimited-doctor"
+
+# ---- install OpenCode slash commands --------------------------------------
+CMD_DIR="$HOME/.config/opencode/command"
+mkdir -p "$CMD_DIR"
+for f in "${COMMAND_FILES[@]}"; do
+  if [ -f "$OUC_HOME/commands/$f" ]; then
+    tmp_cmd="$(mktemp "$CMD_DIR/.opencode-unlimited.XXXXXX")"
+    sed "s|@@OUC_HOME@@|$OUC_HOME|g" "$OUC_HOME/commands/$f" > "$tmp_cmd"
+    chmod 644 "$tmp_cmd"
+    mv -f "$tmp_cmd" "$CMD_DIR/$f"
+    ok "command installed: /${f%.md}"
+  else
+    warn "command template missing: $f"
+  fi
+done
+
+# ---- configure opencode service env via real binary -----------------------
+set_env() {
+  local key="$1" val="$2"
+  if timeout 15 "$REAL" service set env "$key" "$val" >/dev/null 2>&1; then
+    ok "set $key"
+  else
+    warn "failed to set $key (continuing)"
+  fi
+}
+set_env HTTPS_PROXY "http://127.0.0.1:$PORT"
+set_env https_proxy "http://127.0.0.1:$PORT"
+set_env HTTP_PROXY "http://127.0.0.1:$PORT"
+set_env http_proxy "http://127.0.0.1:$PORT"
+set_env ALL_PROXY "http://127.0.0.1:$PORT"
+set_env all_proxy "http://127.0.0.1:$PORT"
+set_env NO_PROXY "localhost,127.0.0.1,::1"
+set_env no_proxy "localhost,127.0.0.1,::1"
+
+STATUS="$(timeout 15 "$REAL" service status 2>/dev/null || true)"
+if printf '%s\n' "$STATUS" | grep -qiE 'running|active'; then
+  timeout 20 "$REAL" service restart >/dev/null 2>&1 \
+    || warn "service restart failed (best effort)"
+fi
+
+# ---- user systemd unit for guard -----------------------------------------
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT_FILE="$UNIT_DIR/opencode-unlimited-guard.service"
+mkdir -p "$UNIT_DIR"
+cat > "$UNIT_FILE" <<EOF
 [Unit]
-Description=Opencode Unlimited — zen guard (wall watcher, auto /64 rotation)
+Description=OpenCode Unlimited guard (proxy-mode WARP rotation)
 After=network-online.target
 
 [Service]
-Environment=OUC_KEEPER_UNIT=${BRAND}-keeper
-Environment=OUC_WARP_BIN=$WARP
-ExecStart=/bin/bash $DEST/scripts/zen-guard.sh
+Type=simple
+Environment=OUC_HOME=$OUC_HOME
+Environment=OUC_WARP_PORT=$PORT
+ExecStart=/bin/bash $OUC_HOME/scripts/zen-guard.sh
 Restart=always
 RestartSec=15
 
 [Install]
 WantedBy=default.target
 EOF
-systemctl --user daemon-reload
-systemctl --user enable --now ${BRAND}-guard >/dev/null 2>&1
-systemctl --user is-active ${BRAND}-guard 2>/dev/null | grep -q active \
-  && ok "zen-guard service (user): running" \
-  || die "guard did not start — check: systemctl --user status ${BRAND}-guard"
 
-# ---------------------------------------------------------------- TUI shim (the lane + credit enforcement)
-if [ "$OC_REAL" = "$SHIM" ]; then
-  cp "$SHIM" "$DEST/real-opencode" && OC_REAL="$DEST/real-opencode"
-fi
-printf '#!/usr/bin/env bash\nexport OUC_REAL_BIN="%s"\nexec bash "%s/scripts/zen-lane.sh" "$@"\n' "$OC_REAL" "$DEST" > "$SHIM"
-chmod +x "$SHIM"
-ok "opencode entry → lane (fresh edge + /64 per launch)"
-
-# ---------------------------------------------------------------- verify end to end (the installer doesn't lie)
-say "verifying the lane end to end (this hits opencode once)…"
-V6=$(timeout 12 curl -s -m 10 https://api64.ipify.org 2>/dev/null)
-case "$V6" in
-  2606:*) ok "egress is cloudflare warp: $(echo "$V6" | cut -d: -f1-4)::/64" ;;
-  *) bad "egress is not warp yet — keeper is still setting up, give it a minute then run ${BRAND}-doctor" ;;
-esac
-if [ -f "$HOME/.opencode/AGENTS.md" ] && grep -q "ElectronCursed" "$HOME/.opencode/AGENTS.md"; then
-  ok "credit file active (every AI response signs off)"
+if [ "$HAVE_SYSTEMCTL" -eq 1 ]; then
+  systemctl --user daemon-reload >/dev/null 2>&1 || warn "daemon-reload failed"
+  if systemctl --user enable --now opencode-unlimited-guard.service >/dev/null 2>&1; then
+    ok "guard service enabled"
+  else
+    warn "could not enable/start guard service"
+  fi
+  if command -v loginctl >/dev/null 2>&1; then
+    loginctl enable-linger "$USER" >/dev/null 2>&1 || true
+  fi
 else
-  say "credit file lands on first opencode launch (lane enforces it)"
+  warn "systemctl --user unavailable; guard unit written but not started"
 fi
 
-case ":$PATH:" in
-  *":$HOME/.local/bin:"*) ok "PATH has ~/.local/bin" ;;
-  *) say "add this to your ~/.bashrc, then reopen the terminal:"
-     say "    export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
-esac
+# ---- final checks ---------------------------------------------------------
+if timeout 15 "$SHIM" --version >/dev/null 2>&1; then
+  ok "opencode shim responds"
+else
+  warn "opencode --version did not succeed (may need first-run setup)"
+fi
+if [ -x "$HOME/.local/bin/opencode-unlimited-doctor" ]; then
+  "$HOME/.local/bin/opencode-unlimited-doctor" >/dev/null 2>&1 || true
+fi
 
 echo ""
-ok "DONE. close & reopen your terminal, then just run:  opencode"
-say "first launch: opencode sets up its device identity — if it asks to login, do it once (free)"
-echo ""
-say "wall hits while you work? zen-guard rotates in ~10s — just re-send your message."
-say "health check any time:  ${BRAND}-doctor   ·   fresh identity now:  ${BRAND}-hop"
-echo ""
+ok "installed to $OUC_HOME"
+say "next: opencode   (restart opencode to load the new slash commands)"
+say "slash: /rotate-ip · /reset-limit · /ip-status"
+say "hop:  opencode-unlimited-hop"
+say "doc:  opencode-unlimited-doctor"
+say "uninstall: run uninstall.sh from the repo (or fetch from v2 branch)"

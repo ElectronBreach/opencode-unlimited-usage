@@ -1,59 +1,315 @@
-#!/bin/bash
-# zen hop — manual identity rotation. deletes the current warp registration,
-# registers fresh, reconnects. you land on a new IPv6 /64 (= new quota bucket).
-#
-# the keeper is paused during the hop — otherwise its 45s tick races us and
-# "helpfully" repairs the tunnel mid-surgery. the kill-switch chain stays
-# installed the whole time (keeper owns it but doesn't remove it on stop),
-# so there is no leak window. keeper resumes on exit no matter what.
+#!/usr/bin/env bash
+# zen-hop — manual WARP identity rotation for proxy mode.
 set -u
 
-# warp binary: env → PATH → common fallbacks. probe with/without --accept-tos
-# (shimmed boxes pass it twice = dead CLI).
-WARP="${OUC_WARP_BIN:-}"
+SCRIPT_PATH="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    SCRIPT_PATH="$(readlink -f "$SCRIPT_PATH" 2>/dev/null || printf '%s' "$SCRIPT_PATH")"
+fi
+SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
+# shellcheck source=lib.sh
+. "$SCRIPT_DIR/lib.sh"
+
+JSON=0
+
+usage() {
+    cat <<'USAGE'
+Usage: zen-hop.sh [--json] [--help]
+
+Rotate the current Cloudflare WARP registration/proxy identity.
+USAGE
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --json) JSON=1 ;;
+        --help|-h) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+WARP="$(ouc_find_warp)"
 if [ -z "$WARP" ]; then
-  if command -v warp-cli >/dev/null 2>&1; then WARP="$(command -v warp-cli)"
-  elif [ -x /usr/bin/warp-cli ]; then WARP=/usr/bin/warp-cli
-  elif [ -x "$HOME/.local/bin/warp-cli" ]; then WARP="$HOME/.local/bin/warp-cli"
-  fi
+    if [ "$JSON" -eq 1 ]; then
+        printf '%s\n' '{"ok":false,"error":"warp-cli not found"}'
+    else
+        echo "zen-hop: warp-cli not found" >&2
+    fi
+    exit 1
 fi
-[ -n "$WARP" ] || { echo "warp-cli not found"; exit 1; }
 
-KEEPER="${OUC_KEEPER_UNIT:-opencode-unlimited-keeper}"
-w(){  sudo -n "$WARP" --accept-tos "$@" >/dev/null 2>&1 && return 0; sudo -n "$WARP" "$@" >/dev/null 2>&1; }
-wo(){ sudo -n "$WARP" --accept-tos "$@" 2>/dev/null && return 0; sudo -n "$WARP" "$@" 2>/dev/null; }
+warp() {
+    "$WARP" --accept-tos "$@"
+}
 
-restore(){ sudo -n systemctl start "$KEEPER" >/dev/null 2>&1 || sudo systemctl start "$KEEPER" >/dev/null 2>&1; }
-trap restore EXIT
+fail_now() {
+    local msg="$1"
+    warp connect >/dev/null 2>&1 || true
+    mkdir -p "$OUC_STATE_DIR"
+    python3 - "$OUC_STATE_FILE" "$msg" <<'PY' 2>/dev/null
+import json
+import os
+import sys
 
-cur_v6(){ timeout 10 curl -s -m 8 https://api64.ipify.org 2>/dev/null; }
+path = sys.argv[1]
+msg = sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    data = {}
 
-OLD_V6=$(cur_v6)
-echo "old /64: ${OLD_V6:-?}"
+if not isinstance(data, dict):
+    data = {}
+data["lastRotation"] = {"ok": False, "error": msg}
+os.makedirs(os.path.dirname(path), exist_ok=True)
+fd, tmp = __import__("tempfile").mkstemp(dir=os.path.dirname(path))
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(data, f)
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(tmp, path)
+PY
 
-sudo systemctl stop "$KEEPER" >/dev/null 2>&1
-echo "-- rotating (keeper paused) --"
-w disconnect
-w registration delete
-NEW=0
-for i in 1 2 3 4 5; do
-  w registration new && { NEW=1; break; }
-  echo "  attempt $i failed"; sleep 8
-done
-[ "$NEW" = 1 ] || { echo "-- registration failed — keeper will keep retrying --"; exit 1; }
-w mode warp
-w connect
+    if [ "$JSON" -eq 1 ]; then
+        python3 -c 'import json,sys; print(json.dumps({"ok":False,"error":sys.argv[1]}))' "$msg"
+    else
+        echo "zen-hop: $msg" >&2
+    fi
+    exit 1
+}
 
-for i in $(seq 1 20); do
-  sleep 3
-  wo status | head -1 | grep -q Connected && break
-done
-
-NEW_V6=$(cur_v6)
-echo "new /64: ${NEW_V6:-?}"
-if [ "$NEW_V6" != "$OLD_V6" ] && [ -n "$NEW_V6" ]; then
-  echo "== FRESH /64 ✓ — re-send your message =="
-  exit 0
+# Ensure WARP is connected.
+if ! warp status 2>/dev/null | grep -q 'Connected'; then
+    warp connect >/dev/null 2>&1 || true
+    connected=0
+    for _ in 1 2 3 4 5; do
+        sleep 1.5
+        if warp status 2>/dev/null | grep -q 'Connected'; then
+            connected=1
+            break
+        fi
+    done
+    if [ "$connected" -ne 1 ]; then
+        fail_now "warp is not connected"
+    fi
 fi
-echo "== cloudflare handed back the same block — run me again =="
-exit 1
+
+PORT="$(ouc_warp_port)"
+if [ -z "$PORT" ]; then
+    fail_now "WARP is not in WarpProxy mode; run: warp-cli --accept-tos mode proxy, warp-cli --accept-tos proxy port $OUC_DEFAULT_WARP_PORT, warp-cli --accept-tos connect"
+fi
+
+# Baseline trace.
+baseline_body="$(ouc_trace_proxy "$PORT" 2>/dev/null)" || baseline_body=""
+if [ -z "$baseline_body" ]; then
+    fail_now "baseline trace through proxy failed"
+fi
+
+baseline_warp="$(ouc_trace_field "$baseline_body" warp)"
+baseline_ip="$(ouc_trace_field "$baseline_body" ip)"
+case "$baseline_warp" in
+    on|plus) ;;
+    *) fail_now "baseline trace is not warp=on/plus" ;;
+esac
+if [ -z "$baseline_ip" ]; then
+    fail_now "baseline trace has no ip"
+fi
+
+old_ip="$baseline_ip"
+old_key="$(ouc_ip_key "$old_ip")"
+if [ -z "$old_key" ]; then
+    fail_now "could not normalize baseline ip"
+fi
+
+# Load blacklist and hop count.
+BLACKLIST=()
+while IFS= read -r key; do
+    [ -n "$key" ] && BLACKLIST+=("$key")
+done < <(python3 - "$OUC_STATE_FILE" <<'PY' 2>/dev/null
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+blacklist = data.get("blacklist", [])
+if not isinstance(blacklist, list):
+    blacklist = []
+for item in blacklist[-200:]:
+    if item is not None:
+        print(str(item))
+PY
+)
+
+OLD_HOPS="$(python3 - "$OUC_STATE_FILE" <<'PY' 2>/dev/null
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+value = data.get("hops", 0)
+try:
+    print(int(value))
+except (TypeError, ValueError):
+    print(0)
+PY
+)"
+OLD_HOPS="${OLD_HOPS:-0}"
+case "$OLD_HOPS" in
+    ''|*[!0-9]*) OLD_HOPS=0 ;;
+esac
+
+declare -A BLOCKED=()
+for key in "${BLACKLIST[@]}"; do
+    BLOCKED["$key"]=1
+done
+BLOCKED["$old_key"]=1
+
+is_blocked() {
+    [ -n "${BLOCKED[$1]:-}" ]
+}
+
+FOUND_IP=""
+FOUND_KEY=""
+METHOD=""
+
+poll_for_new_ip() {
+    local i body wfield ip2 key2
+    for i in $(seq 1 14); do
+        sleep 1.2
+        body="$(ouc_trace_proxy "$PORT" 2>/dev/null)" || body=""
+        [ -n "$body" ] || continue
+        wfield="$(ouc_trace_field "$body" warp)"
+        ip2="$(ouc_trace_field "$body" ip)"
+        key2="$(ouc_ip_key "$ip2")"
+        if { [ "$wfield" = "on" ] || [ "$wfield" = "plus" ]; } \
+            && [ -n "$ip2" ] && [ -n "$key2" ] \
+            && [ "$key2" != "$old_key" ] && ! is_blocked "$key2"; then
+            FOUND_IP="$ip2"
+            FOUND_KEY="$key2"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Primary rotation.
+for _ in 1 2 3; do
+    warp tunnel rotate-keys >/dev/null 2>&1 || true
+    warp connect >/dev/null 2>&1 || true
+    if poll_for_new_ip; then
+        METHOD="rotate-keys"
+        break
+    fi
+    warp disconnect >/dev/null 2>&1 || true
+    sleep 0.7
+    warp connect >/dev/null 2>&1 || true
+done
+
+# Fallback rotation.
+if [ -z "$FOUND_IP" ]; then
+    for _ in 1 2; do
+        warp disconnect >/dev/null 2>&1 || true
+        warp registration delete >/dev/null 2>&1 || true
+        sleep 0.9
+        if ! warp registration new >/dev/null 2>&1; then
+            warp register >/dev/null 2>&1 || true
+        fi
+        # registration new may reset mode to default; keep the proxy lane alive.
+        settings_after="$(warp settings 2>/dev/null || true)"
+        if ! printf '%s\n' "$settings_after" | grep -qi 'WarpProxy'; then
+            warp mode proxy >/dev/null 2>&1 || true
+            warp proxy port "$PORT" >/dev/null 2>&1 || true
+        fi
+        warp connect >/dev/null 2>&1 || true
+        if poll_for_new_ip; then
+            METHOD="registration"
+            break
+        fi
+    done
+fi
+
+if [ -z "$FOUND_IP" ] || [ -z "$FOUND_KEY" ] || [ -z "$METHOD" ]; then
+    fail_now "rotation failed to obtain a new warp identity"
+fi
+
+new_ip="$FOUND_IP"
+new_key="$FOUND_KEY"
+
+# Success: update state atomically.
+mkdir -p "$OUC_STATE_DIR"
+python3 - "$OUC_STATE_FILE" "$old_ip" "$new_ip" "$old_key" "$new_key" "$METHOD" "$OLD_HOPS" <<'PY' 2>/dev/null
+import json
+import os
+import sys
+import tempfile
+import time
+
+path = sys.argv[1]
+old_ip = sys.argv[2]
+new_ip = sys.argv[3]
+old_key = sys.argv[4]
+new_key = sys.argv[5]
+method = sys.argv[6]
+old_hops = int(sys.argv[7])
+
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+
+blacklist = data.get("blacklist", [])
+if not isinstance(blacklist, list):
+    blacklist = []
+blacklist = [str(x) for x in blacklist if x is not None]
+blacklist = list(dict.fromkeys(blacklist + [old_key]))[-200:]
+
+now = int(time.time())
+data["blacklist"] = blacklist
+data["hops"] = old_hops + 1
+data["current"] = new_ip
+data["last_hop"] = now
+data["lastRotation"] = {
+    "ok": True,
+    "method": method,
+    "oldIp": old_ip,
+    "newIp": new_ip,
+    "oldKey": old_key,
+    "newKey": new_key,
+    "at": now,
+}
+
+os.makedirs(os.path.dirname(path), exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(data, f)
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(tmp, path)
+PY
+
+hops=$((OLD_HOPS + 1))
+if [ "$JSON" -eq 1 ]; then
+    python3 -c 'import json,sys; print(json.dumps({"ok":True,"oldIp":sys.argv[1],"newIp":sys.argv[2],"oldKey":sys.argv[3],"newKey":sys.argv[4],"method":sys.argv[5],"hops":int(sys.argv[6])}))' \
+        "$old_ip" "$new_ip" "$old_key" "$new_key" "$METHOD" "$hops"
+else
+    echo "rotated: $old_ip -> $new_ip ($METHOD), hops=$hops"
+fi
+
+exit 0
