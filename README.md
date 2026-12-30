@@ -1,8 +1,9 @@
-# OpenCode Unlimited Usage (v2 — proxy mode)
+# OpenCode Unlimited Usage
 
-Proxy-mode WARP rotation for stock OpenCode v2.7.0 on Linux/WSL2. No sudo,
-no iptables, no TUN mode, no systemd system units. WARP stays in WarpProxy
-mode on `127.0.0.1` (port discovered from `warp-cli --accept-tos settings`).
+Proxy-mode WARP rotation for **stock OpenCode v2.7.x** on Linux/WSL2. No sudo,
+no iptables, no TUN mode, no systemd system units, no Arcode dependency. WARP
+stays in WarpProxy mode on `127.0.0.1` (port discovered from
+`warp-cli --accept-tos settings`).
 
 ## What it does
 
@@ -38,16 +39,18 @@ egress `/64` without touching your real IP, your routes, or your opencode data:
 
 ## Install
 
-Local clone:
+One command (Linux / WSL2, normal user — not root):
 
 ```bash
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/ElectronBreach/opencode-unlimited-usage/main/install.sh | bash
 ```
 
-Or one-shot from the v2 branch:
+Or from a local clone:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ElectronBreach/opencode-unlimited-usage/v2/install.sh | bash
+git clone https://github.com/ElectronBreach/opencode-unlimited-usage.git
+cd opencode-unlimited-usage
+./install.sh
 ```
 
 The installer refuses to run as root, requires linux/python3/curl/bash, warns
@@ -56,6 +59,8 @@ proxy port, detects the real opencode binary, backs up and replaces
 `~/.local/bin/opencode` with the lane shim, configures the opencode service
 env, installs the `/rotate-ip`, `/reset-limit`, `/ip-status` slash commands,
 and enables the user guard unit.
+
+After install, restart OpenCode once so the new slash commands load.
 
 ## How it works
 
@@ -103,12 +108,18 @@ On a wall error: wait ~10s for the guard, then re-send your message. Or run
 ./uninstall.sh
 ```
 
+Or one-shot:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ElectronBreach/opencode-unlimited-usage/main/uninstall.sh | bash
+```
+
 Stops/disables the guard unit, restores `~/.local/bin/opencode`, removes the
 three installed slash commands, clears the opencode service proxy env only if
 it points at this tool's port, removes `$OUC_HOME`, and leaves WARP and
 opencode data untouched. A stale root leftover
-(`/usr/local/bin/opencode-unlimited-keeper`) is reported but never removed
-automatically.
+(`/usr/local/bin/opencode-unlimited-keeper` from the old TUN build) is
+reported but never removed automatically.
 
 ## Limitations
 

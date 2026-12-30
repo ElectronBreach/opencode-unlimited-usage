@@ -7,7 +7,7 @@
 set -euo pipefail
 
 OUC_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-unlimited"
-OUC_RAW_BASE="${OUC_RAW_BASE:-https://raw.githubusercontent.com/ElectronBreach/opencode-unlimited-usage/v2}"
+OUC_RAW_BASE="${OUC_RAW_BASE:-https://raw.githubusercontent.com/ElectronBreach/opencode-unlimited-usage/main}"
 
 say()  { printf '  %s\n' "$*"; }
 ok()   { printf '  \033[32m✓\033[0m %s\n' "$*"; }
@@ -296,4 +296,4 @@ say "next: opencode   (restart opencode to load the new slash commands)"
 say "slash: /rotate-ip · /reset-limit · /ip-status"
 say "hop:  opencode-unlimited-hop"
 say "doc:  opencode-unlimited-doctor"
-say "uninstall: run uninstall.sh from the repo (or fetch from v2 branch)"
+say "uninstall: run uninstall.sh from the repo (or fetch from main)"
