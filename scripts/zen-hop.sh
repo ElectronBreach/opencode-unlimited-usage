@@ -187,20 +187,33 @@ FOUND_KEY=""
 METHOD=""
 
 poll_for_new_ip() {
-    local i body wfield ip2 key2
-    for i in $(seq 1 14); do
-        sleep 1.2
+    # Require the new /64 to be seen on two consecutive proxy traces so a
+    # transient post-rotation identity does not get recorded as success.
+    local i body wfield ip2 key2 stable=0 prev_key=""
+    for i in $(seq 1 20); do
+        sleep 1.5
         body="$(ouc_trace_proxy "$PORT" 2>/dev/null)" || body=""
-        [ -n "$body" ] || continue
+        [ -n "$body" ] || { prev_key=""; stable=0; continue; }
         wfield="$(ouc_trace_field "$body" warp)"
         ip2="$(ouc_trace_field "$body" ip)"
         key2="$(ouc_ip_key "$ip2")"
         if { [ "$wfield" = "on" ] || [ "$wfield" = "plus" ]; } \
             && [ -n "$ip2" ] && [ -n "$key2" ] \
             && [ "$key2" != "$old_key" ] && ! is_blocked "$key2"; then
-            FOUND_IP="$ip2"
-            FOUND_KEY="$key2"
-            return 0
+            if [ "$key2" = "$prev_key" ]; then
+                stable=$((stable + 1))
+            else
+                stable=1
+                prev_key="$key2"
+            fi
+            if [ "$stable" -ge 2 ]; then
+                FOUND_IP="$ip2"
+                FOUND_KEY="$key2"
+                return 0
+            fi
+        else
+            prev_key=""
+            stable=0
         fi
     done
     return 1
@@ -240,6 +253,21 @@ if [ -z "$FOUND_IP" ]; then
             break
         fi
     done
+fi
+
+# Final settle check: the new /64 must still be the exit after a short pause.
+if [ -n "$FOUND_IP" ] && [ -n "$FOUND_KEY" ]; then
+    sleep 2
+    final_body="$(ouc_trace_proxy "$PORT" 2>/dev/null)" || final_body=""
+    final_warp="$(ouc_trace_field "$final_body" warp)"
+    final_ip="$(ouc_trace_field "$final_body" ip)"
+    final_key="$(ouc_ip_key "$final_ip")"
+    if { [ "$final_warp" != "on" ] && [ "$final_warp" != "plus" ]; } \
+        || [ "$final_key" != "$FOUND_KEY" ]; then
+        FOUND_IP=""
+        FOUND_KEY=""
+        METHOD=""
+    fi
 fi
 
 if [ -z "$FOUND_IP" ] || [ -z "$FOUND_KEY" ] || [ -z "$METHOD" ]; then
