@@ -123,31 +123,7 @@ if [ -z "$old_key" ]; then
     fail_now "could not normalize baseline ip"
 fi
 
-# Load blacklist and hop count.
-BLACKLIST=()
-while IFS= read -r key; do
-    [ -n "$key" ] && BLACKLIST+=("$key")
-done < <(python3 - "$OUC_STATE_FILE" <<'PY' 2>/dev/null
-import json
-import sys
-
-path = sys.argv[1]
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-except Exception:
-    data = {}
-if not isinstance(data, dict):
-    data = {}
-blacklist = data.get("blacklist", [])
-if not isinstance(blacklist, list):
-    blacklist = []
-for item in blacklist[-200:]:
-    if item is not None:
-        print(str(item))
-PY
-)
-
+# Load hop count.
 OLD_HOPS="$(python3 - "$OUC_STATE_FILE" <<'PY' 2>/dev/null
 import json
 import sys
@@ -172,90 +148,106 @@ case "$OLD_HOPS" in
     ''|*[!0-9]*) OLD_HOPS=0 ;;
 esac
 
-declare -A BLOCKED=()
-for key in "${BLACKLIST[@]}"; do
-    BLOCKED["$key"]=1
-done
-BLOCKED["$old_key"]=1
-
-is_blocked() {
-    [ -n "${BLOCKED[$1]:-}" ]
-}
-
 FOUND_IP=""
 FOUND_KEY=""
 METHOD=""
+ACCEPT_MODE="strict"
+
+FOUND_PREFIX=""
+
+ip_differs() {
+    # strict: new /64 prefix; relaxed: any new full /128 exit.
+    if [ "$1" = "strict" ]; then
+        [ -n "$2" ] && [ "$2" != "$old_key" ]
+    else
+        [ -n "$2" ] && [ "$2" != "$old_ip" ]
+    fi
+}
+
+identity_matches() {
+    # strict: compare /64 keys; relaxed: compare full exit IPs.
+    if [ "$1" = "strict" ]; then
+        [ -n "$2" ] && [ "$2" = "$FOUND_PREFIX" ]
+    else
+        [ -n "$3" ] && [ "$3" = "$FOUND_IP" ]
+    fi
+}
 
 poll_for_new_ip() {
-    # Require the new /64 to be seen on two consecutive proxy traces so a
-    # transient post-rotation identity does not get recorded as success.
-    local i body wfield ip2 key2 stable=0 prev_key=""
+    # $1 = strict|relaxed. The new identity must be seen on two consecutive
+    # proxy traces so a transient post-rotation identity is not recorded.
+    local mode="$1" i body wfield ip2 key2 stable=0 prev=""
     for i in $(seq 1 20); do
         sleep 1.5
         body="$(ouc_trace_proxy "$PORT" 2>/dev/null)" || body=""
-        [ -n "$body" ] || { prev_key=""; stable=0; continue; }
+        [ -n "$body" ] || { prev=""; stable=0; continue; }
         wfield="$(ouc_trace_field "$body" warp)"
         ip2="$(ouc_trace_field "$body" ip)"
         key2="$(ouc_ip_key "$ip2")"
         if { [ "$wfield" = "on" ] || [ "$wfield" = "plus" ]; } \
-            && [ -n "$ip2" ] && [ -n "$key2" ] \
-            && [ "$key2" != "$old_key" ] && ! is_blocked "$key2"; then
-            if [ "$key2" = "$prev_key" ]; then
-                stable=$((stable + 1))
-            else
-                stable=1
-                prev_key="$key2"
-            fi
+            && ip_differs "$mode" "$ip2"; then
+            if [ "$mode" = "strict" ]; then prev="$key2"; else prev="$ip2"; fi
+            stable=$((stable + 1))
             if [ "$stable" -ge 2 ]; then
                 FOUND_IP="$ip2"
                 FOUND_KEY="$key2"
+                FOUND_PREFIX="$key2"
                 return 0
             fi
         else
-            prev_key=""
+            prev=""
             stable=0
         fi
     done
     return 1
 }
 
-# Primary rotation.
-for _ in 1 2 3; do
-    warp tunnel rotate-keys >/dev/null 2>&1 || true
-    warp connect >/dev/null 2>&1 || true
-    if poll_for_new_ip; then
-        METHOD="rotate-keys"
-        break
-    fi
-    warp disconnect >/dev/null 2>&1 || true
-    sleep 0.7
-    warp connect >/dev/null 2>&1 || true
+# Primary rotation. First pass wants a brand-new /64; second pass accepts any
+# new /128 exit because the free WARP pool reuses regional /64s constantly.
+for _pass in strict relaxed; do
+    for _ in 1 2 3; do
+        warp tunnel rotate-keys >/dev/null 2>&1 || true
+        warp connect >/dev/null 2>&1 || true
+        if poll_for_new_ip "$_pass"; then
+            METHOD="rotate-keys"
+            ACCEPT_MODE="$_pass"
+            break
+        fi
+        warp disconnect >/dev/null 2>&1 || true
+        sleep 0.7
+        warp connect >/dev/null 2>&1 || true
+    done
+    [ -n "$FOUND_IP" ] && break
 done
 
 # Fallback rotation.
 if [ -z "$FOUND_IP" ]; then
-    for _ in 1 2; do
-        warp disconnect >/dev/null 2>&1 || true
-        warp registration delete >/dev/null 2>&1 || true
-        sleep 0.9
-        if ! warp registration new >/dev/null 2>&1; then
-            warp register >/dev/null 2>&1 || true
-        fi
-        # registration new may reset mode to default; keep the proxy lane alive.
-        settings_after="$(warp settings 2>/dev/null || true)"
-        if ! printf '%s\n' "$settings_after" | grep -qi 'WarpProxy'; then
-            warp mode proxy >/dev/null 2>&1 || true
-            warp proxy port "$PORT" >/dev/null 2>&1 || true
-        fi
-        warp connect >/dev/null 2>&1 || true
-        if poll_for_new_ip; then
-            METHOD="registration"
-            break
-        fi
+    for _pass in strict relaxed; do
+        for _ in 1 2; do
+            warp disconnect >/dev/null 2>&1 || true
+            warp registration delete >/dev/null 2>&1 || true
+            sleep 0.9
+            if ! warp registration new >/dev/null 2>&1; then
+                warp register >/dev/null 2>&1 || true
+            fi
+            # registration new may reset mode to default; keep the proxy lane alive.
+            settings_after="$(warp settings 2>/dev/null || true)"
+            if ! printf '%s\n' "$settings_after" | grep -qi 'WarpProxy'; then
+                warp mode proxy >/dev/null 2>&1 || true
+                warp proxy port "$PORT" >/dev/null 2>&1 || true
+            fi
+            warp connect >/dev/null 2>&1 || true
+            if poll_for_new_ip "$_pass"; then
+                METHOD="registration"
+                ACCEPT_MODE="$_pass"
+                break
+            fi
+        done
+        [ -n "$FOUND_IP" ] && break
     done
 fi
 
-# Final settle check: the new /64 must still be the exit after a short pause.
+# Final settle check: the accepted identity must still be the exit after a pause.
 if [ -n "$FOUND_IP" ] && [ -n "$FOUND_KEY" ]; then
     sleep 2
     final_body="$(ouc_trace_proxy "$PORT" 2>/dev/null)" || final_body=""
@@ -263,9 +255,10 @@ if [ -n "$FOUND_IP" ] && [ -n "$FOUND_KEY" ]; then
     final_ip="$(ouc_trace_field "$final_body" ip)"
     final_key="$(ouc_ip_key "$final_ip")"
     if { [ "$final_warp" != "on" ] && [ "$final_warp" != "plus" ]; } \
-        || [ "$final_key" != "$FOUND_KEY" ]; then
+        || ! identity_matches "$ACCEPT_MODE" "$final_key" "$final_ip"; then
         FOUND_IP=""
         FOUND_KEY=""
+        FOUND_PREFIX=""
         METHOD=""
     fi
 fi
@@ -306,7 +299,7 @@ blacklist = data.get("blacklist", [])
 if not isinstance(blacklist, list):
     blacklist = []
 blacklist = [str(x) for x in blacklist if x is not None]
-blacklist = list(dict.fromkeys(blacklist + [old_key]))[-200:]
+blacklist = list(dict.fromkeys(blacklist + [old_key]))[-8:]
 
 now = int(time.time())
 data["blacklist"] = blacklist
